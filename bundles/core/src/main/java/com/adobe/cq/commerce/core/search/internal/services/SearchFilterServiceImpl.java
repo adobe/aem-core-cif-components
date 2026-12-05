@@ -16,12 +16,19 @@
 package com.adobe.cq.commerce.core.search.internal.services;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.sling.api.SlingHttpServletRequest;
 import org.apache.sling.api.resource.Resource;
@@ -54,12 +61,26 @@ import com.adobe.cq.commerce.magento.graphql.__TypeQuery;
 import com.adobe.cq.commerce.magento.graphql.__TypeQueryDefinition;
 import com.adobe.cq.commerce.magento.graphql.gson.Error;
 import com.day.cq.wcm.api.Page;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 
 @Component(service = { SearchFilterServiceImpl.class, SearchFilterService.class })
 @Designate(ocd = SearchFilterServiceImpl.Configuration.class)
 public class SearchFilterServiceImpl implements SearchFilterService {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(SearchFilterServiceImpl.class);
+
+    private static final String INTROSPECTION_NOT_ALLOWED = "introspection is not allowed";
+    private static final String FILTER_EQUAL_TYPE = "FilterEqualTypeInput";
+    private static final String FILTER_RANGE_TYPE = "FilterRangeTypeInput";
+    private static final String FILTER_MATCH_TYPE = "FilterMatchTypeInput";
+    private static final String ATTRIBUTES_LIST_FIELD = "attributesList";
+    static final String ATTRIBUTES_LIST_QUERY = "{" + ATTRIBUTES_LIST_FIELD + "_custom_:" + ATTRIBUTES_LIST_FIELD
+        + "(entityType:CATALOG_PRODUCT){items{code frontend_input options{value} ...on CatalogAttributeMetadata{is_filterable "
+        + "is_searchable is_visible_in_advanced_search}}}}";
+    // Fields Adobe Commerce always defines on ProductAttributeFilterInput, all of them are equality filters
+    private static final List<String> STATIC_FILTER_FIELDS = Collections.unmodifiableList(Arrays.asList("category_uid", "category_id",
+        "category_url_path", "url_key", "sku"));
 
     @ObjectClassDefinition(name = "CIF Search Filter Service")
     @interface Configuration {
@@ -74,6 +95,8 @@ public class SearchFilterServiceImpl implements SearchFilterService {
     }
 
     private boolean enforcePost;
+    private final AtomicBoolean attributesListWarnLogged = new AtomicBoolean();
+    private final AtomicBoolean staticFiltersWarnLogged = new AtomicBoolean();
 
     @Activate
     protected void activate(Configuration configuration) {
@@ -203,10 +226,115 @@ public class SearchFilterServiceImpl implements SearchFilterService {
         if (CollectionUtils.isNotEmpty(response.getErrors())) {
             response.getErrors()
                 .forEach(err -> LOGGER.debug("An error has occurred: {} ({})", err.getMessage(), err.getCategory()));
+            if (isIntrospectionNotAllowed(response.getErrors())) {
+                return Pair.of(fetchFilterFieldsWithoutIntrospection(magentoGraphqlClient), Collections.emptyList());
+            }
             return Pair.of(Collections.emptyList(), response.getErrors());
         }
 
         __Type type = response.getData().__getType();
         return Pair.of(type != null ? type.getInputFields() : Collections.emptyList(), Collections.emptyList());
+    }
+
+    private static boolean isIntrospectionNotAllowed(List<Error> errors) {
+        return errors.stream().anyMatch(err -> err != null && StringUtils.containsIgnoreCase(err.getMessage(),
+            INTROSPECTION_NOT_ALLOWED));
+    }
+
+    /**
+     * Builds the fields of {@code ProductAttributeFilterInput} without introspection, the same way Adobe Commerce builds that
+     * input type: the static fields plus all product attributes that are filterable, or searchable and visible in advanced
+     * search. If the attribute list cannot be fetched (e.g. Adobe Commerce older than 2.4.7), only the static fields are
+     * returned.
+     *
+     * @param magentoGraphqlClient client for making Magento GraphQL requests
+     * @return the fields of {@code ProductAttributeFilterInput}
+     */
+    private List<__InputValue> fetchFilterFieldsWithoutIntrospection(final MagentoGraphqlClient magentoGraphqlClient) {
+        Map<String, String> filterFields = new LinkedHashMap<>();
+
+        // attributesList is not part of the generated schema classes, the _custom_ alias suffix makes the response
+        // deserializer accept it and store the raw JSON under the field name
+        final GraphqlResponse<Query, Error> response = enforcePost
+            ? magentoGraphqlClient.execute(ATTRIBUTES_LIST_QUERY, HttpMethod.POST)
+            : magentoGraphqlClient.execute(ATTRIBUTES_LIST_QUERY);
+
+        JsonElement items = null;
+        if (CollectionUtils.isEmpty(response.getErrors()) && response.getData() != null) {
+            Object attributesList = response.getData().get(ATTRIBUTES_LIST_FIELD);
+            items = attributesList instanceof JsonObject ? ((JsonObject) attributesList).get("items") : null;
+        }
+
+        if (items != null && items.isJsonArray()) {
+            for (JsonElement item : items.getAsJsonArray()) {
+                if (item != null && item.isJsonObject() && isFilterAttribute(item.getAsJsonObject())) {
+                    String code = getString(item.getAsJsonObject(), "code");
+                    filterFields.put(code, getFilterType(code, getString(item.getAsJsonObject(), "frontend_input")));
+                }
+            }
+            logWarnOnce(attributesListWarnLogged,
+                "GraphQL introspection is not allowed, the search filters were built from the product attributes list");
+        } else {
+            String reason = CollectionUtils.isNotEmpty(response.getErrors())
+                ? response.getErrors().stream().filter(Objects::nonNull).map(Error::getMessage).collect(Collectors.joining("; "))
+                : "no attributes returned";
+            logWarnOnce(staticFiltersWarnLogged, "GraphQL introspection is not allowed and the product attributes list could not be "
+                + "fetched, only the static search filters {} are available: {}", STATIC_FILTER_FIELDS, reason);
+        }
+
+        STATIC_FILTER_FIELDS.forEach(code -> filterFields.put(code, FILTER_EQUAL_TYPE));
+
+        return filterFields.entrySet().stream()
+            .map(e -> new __InputValue().setName(e.getKey()).setType(new __Type().setName(e.getValue())))
+            .collect(Collectors.toList());
+    }
+
+    // the fallback runs for every uncached search request, so each outcome is logged as warning only once
+    private static void logWarnOnce(AtomicBoolean logged, String message, Object... args) {
+        if (logged.compareAndSet(false, true)) {
+            LOGGER.warn(message + " (repeated occurrences are logged at DEBUG level)", args);
+        } else {
+            LOGGER.debug(message, args);
+        }
+    }
+
+    private static boolean isFilterAttribute(JsonObject attribute) {
+        if (StringUtils.isBlank(getString(attribute, "code"))) {
+            return false;
+        }
+        boolean filterable = getBoolean(attribute, "is_filterable");
+        boolean searchable = getBoolean(attribute, "is_searchable") && getBoolean(attribute, "is_visible_in_advanced_search");
+        if (!filterable && !searchable) {
+            return false;
+        }
+        // Adobe Commerce excludes user-defined select attributes without options, attributesList returns the options of
+        // system attributes from their source model
+        JsonElement options = attribute.get("options");
+        boolean hasOptions = options != null && options.isJsonArray() && options.getAsJsonArray().size() > 0;
+        return !"select".equalsIgnoreCase(getString(attribute, "frontend_input")) || hasOptions;
+    }
+
+    private static String getFilterType(String code, String frontendInput) {
+        if ("sku".equals(code)) {
+            return FILTER_EQUAL_TYPE;
+        }
+        String input = StringUtils.lowerCase(frontendInput, Locale.ROOT);
+        if ("select".equals(input) || "multiselect".equals(input) || "boolean".equals(input)) {
+            return FILTER_EQUAL_TYPE;
+        }
+        if ("price".equals(input) || "date".equals(input) || "datetime".equals(input)) {
+            return FILTER_RANGE_TYPE;
+        }
+        return FILTER_MATCH_TYPE;
+    }
+
+    private static String getString(JsonObject object, String member) {
+        JsonElement value = object.get(member);
+        return value != null && value.isJsonPrimitive() ? value.getAsString() : null;
+    }
+
+    private static boolean getBoolean(JsonObject object, String member) {
+        JsonElement value = object.get(member);
+        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isBoolean() && value.getAsBoolean();
     }
 }
