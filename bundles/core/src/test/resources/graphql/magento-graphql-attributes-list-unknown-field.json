@@ -1,0 +1,16 @@
+{
+  "errors": [
+    {
+      "message": "Cannot query field \"attributesList\" on type \"Query\".",
+      "locations": [
+        {
+          "line": 1,
+          "column": 2
+        }
+      ],
+      "extensions": {
+        "category": "graphql"
+      }
+    }
+  ]
+}

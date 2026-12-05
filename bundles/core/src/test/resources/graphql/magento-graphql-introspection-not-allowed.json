@@ -1,0 +1,16 @@
+{
+  "errors": [
+    {
+      "message": "GraphQL introspection is not allowed, but the query contained __schema or __type",
+      "locations": [
+        {
+          "line": 1,
+          "column": 2
+        }
+      ],
+      "extensions": {
+        "category": "graphql"
+      }
+    }
+  ]
+}

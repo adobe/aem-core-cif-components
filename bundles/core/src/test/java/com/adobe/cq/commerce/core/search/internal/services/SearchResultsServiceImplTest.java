@@ -36,6 +36,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Answers;
 import org.mockito.ArgumentCaptor;
+import org.mockito.Matchers;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.internal.util.reflection.Whitebox;
@@ -59,6 +60,7 @@ import com.adobe.cq.commerce.core.search.models.SearchAggregation;
 import com.adobe.cq.commerce.core.search.models.SearchAggregationOption;
 import com.adobe.cq.commerce.core.search.models.SearchResultsSet;
 import com.adobe.cq.commerce.core.search.models.Sorter;
+import com.adobe.cq.commerce.core.testing.Utils;
 import com.adobe.cq.commerce.graphql.client.GraphqlResponse;
 import com.adobe.cq.commerce.magento.graphql.Aggregation;
 import com.adobe.cq.commerce.magento.graphql.AggregationOption;
@@ -318,6 +320,44 @@ public class SearchResultsServiceImplTest {
         assertThat(lifestyleOption.getDisplayLabel()).isEqualTo("Lifestyle");
         assertThat(lifestyleOption.getFilterValue()).isEqualTo("lifestyle");
         assertThat(lifestyleOption.getCount()).isEqualTo(3);
+    }
+
+    @Test
+    public void testFiltersAppliedWithoutIntrospection() throws Exception {
+        // use the real search filter service, with GraphQL introspection disabled on Adobe Commerce
+        Whitebox.setInternalState(serviceUnderTest, "searchFilterService", new SearchFilterServiceImpl());
+        Error introspectionError = new Error();
+        introspectionError.setMessage("GraphQL introspection is not allowed, but the query contained __schema or __type");
+        GraphqlResponse<Query, Error> typeResponse = new GraphqlResponse<>();
+        typeResponse.setErrors(Collections.singletonList(introspectionError));
+        GraphqlResponse<Query, Error> attributesListResponse = new GraphqlResponse<>();
+        attributesListResponse.setData(Utils.getQueryFromResource("graphql/magento-graphql-attributes-list-result.json"));
+        GraphqlResponse<Query, Error> metadataResponse = new GraphqlResponse<>();
+        metadataResponse.setData(new Query());
+        when(magentoGraphqlClient.execute(Matchers.startsWith("{__type"))).thenReturn(typeResponse);
+        when(magentoGraphqlClient.execute(Matchers.startsWith("{attributesList_custom_"))).thenReturn(attributesListResponse);
+        when(magentoGraphqlClient.execute(Matchers.startsWith("{customAttributeMetadata"))).thenReturn(metadataResponse);
+
+        Map<String, String> filters = new HashMap<>();
+        filters.put("color", "49");
+        filters.put("name", "sport");
+        filters.put("price", "20_30");
+        filters.put("utm_source", "newsletter");
+        searchOptions.setAttributeFilters(filters);
+        searchOptions.setCategoryUid("foobar");
+
+        SearchResultsSet resultsSet = serviceUnderTest.performSearch(searchOptions, resource, productPage, request);
+
+        ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
+        verify(magentoGraphqlClient, Mockito.atLeastOnce()).execute(captor.capture());
+        String productsQuery = captor.getAllValues().stream().filter(q -> q.startsWith("{products")).findFirst().get();
+        assertThat(productsQuery).contains("category_uid:{eq:\"foobar\"}");
+        assertThat(productsQuery).contains("color:{eq:\"49\"}");
+        assertThat(productsQuery).contains("name:{match:\"sport\"}");
+        assertThat(productsQuery).contains("price:{from:\"20\",to:\"30\"}");
+        assertThat(productsQuery).doesNotContain("utm_source");
+        assertThat(resultsSet.hasErrors()).isFalse();
+        assertThat(resultsSet.getProductListItems()).hasSize(1);
     }
 
     @Test
