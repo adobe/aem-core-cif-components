@@ -21,5 +21,5 @@
      data-sly-call="${carouselTpl.carousel @ carousel = carousel, items = carousel.products, componentType='productcarousel'}"></sly>
 
 <sly data-sly-call="${templates.placeholder @ isEmpty = !carousel.isConfigured}" />
-<sly data-sly-set.emptyText="${'Configured, but no products to display' @ i18n}"
+<sly data-sly-set.emptyText="${'Configured, but no products to display' @ i18n, locale=request.locale}"
      data-sly-call="${templates.placeholder @ isEmpty = carousel.isConfigured && !hasProducts, emptyTextAppend = emptyText}" />
