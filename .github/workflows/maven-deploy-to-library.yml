@@ -22,7 +22,7 @@ jobs:
     outputs:
       should_run: ${{ steps.should_run.outputs.should_run }}
     steps:
-      - uses: actions/checkout@ec3a7ce113134d7a93b817d10a8272cb61118579 # renovate: tag=v2
+      - uses: actions/checkout@0717577d45739eb3c851188b29f50ed6c0b2194e # v2
       - name: Print latest_commit
         run: echo ${{ github.sha }}
       - name: Check latest commit is less than a day
@@ -38,7 +38,7 @@ jobs:
     name: Deploy CIF Core Components Library
     steps:
       # Checkout this project into a sub folder
-      - uses: actions/checkout@ec3a7ce113134d7a93b817d10a8272cb61118579 # renovate: tag=v2
+      - uses: actions/checkout@0717577d45739eb3c851188b29f50ed6c0b2194e # v2
         with:
           path: sub
       # Cleanup sub project
