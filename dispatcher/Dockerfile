@@ -12,7 +12,7 @@
 #
 ################################################################################
 
-FROM httpd:2.4@sha256:1d71eef54c08435c0be99877c408637f03112dc9f929fba3cccdd15896099b02
+FROM httpd:2.4@sha256:9cf7522cf82993ba13c53f0a81ff3b4fff5ae2a7e50daaa95421fbf13f8ec82f
 
 ENV DISPATCHER_VERSION 4.3.3
 
