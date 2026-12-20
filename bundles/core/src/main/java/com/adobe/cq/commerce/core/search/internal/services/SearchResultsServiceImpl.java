@@ -16,12 +16,16 @@
 package com.adobe.cq.commerce.core.search.internal.services;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -91,6 +95,10 @@ public class SearchResultsServiceImpl implements SearchResultsService {
 
     private static final String CATEGORY_ID_FILTER = "category_id";
     private static final String CATEGORY_UID_FILTER = "category_uid";
+    // the request parameters CIF uses for the search itself, they are never applied as attribute filters without introspection
+    private static final Set<String> SEARCH_PARAMETERS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+        SearchOptionsImpl.SEARCH_QUERY_PARAMETER_ID, SearchOptionsImpl.CURRENT_PAGE_PARAMETER_ID, Sorter.PARAMETER_SORT_KEY,
+        Sorter.PARAMETER_SORT_ORDER)));
 
     @Reference
     private SearchFilterServiceImpl searchFilterService;
@@ -212,12 +220,18 @@ public class SearchResultsServiceImpl implements SearchResultsService {
 
         // We will use the search filter service to retrieve all of the potential available filters the commerce system
         // has available for querying against
-        Pair<List<FilterAttributeMetadata>, List<Error>> filterAttributeInfo = searchFilterService
+        SearchFilterServiceImpl.AvailableFilters filterAttributeInfo = searchFilterService
             .retrieveCurrentlyAvailableCommerceFiltersInfo(request, page);
-        List<FilterAttributeMetadata> availableFilters = filterAttributeInfo.getLeft();
+        List<FilterAttributeMetadata> availableFilters = filterAttributeInfo.getFilters();
         SorterKey currentSorterKey = findSortKey(mutableSearchOptions);
-        if (filterAttributeInfo.getRight() != null) {
-            errors.addAll(filterAttributeInfo.getRight());
+        if (filterAttributeInfo.getErrors() != null) {
+            errors.addAll(filterAttributeInfo.getErrors());
+        }
+        if (filterAttributeInfo.isIntrospectionDisabled()) {
+            // Without introspection the filters of the product attributes are not known upfront, the filters of the requested
+            // attributes are resolved before the search, the ones of the aggregated attributes after it
+            availableFilters = addAttributeFilters(availableFilters, getRequestedFilterCodes(mutableSearchOptions), request, page,
+                errors);
         }
 
         String productsQueryString = generateProductsQueryString(mutableSearchOptions, availableFilters, productQueryHook,
@@ -225,6 +239,10 @@ public class SearchResultsServiceImpl implements SearchResultsService {
             currentSorterKey);
         LOGGER.debug("Generated products query string {}", productsQueryString);
         GraphqlResponse<Query, Error> response = magentoGraphqlClient.execute(productsQueryString);
+
+        if (filterAttributeInfo.isIntrospectionDisabled() && CollectionUtils.isEmpty(response.getErrors())) {
+            availableFilters = addAttributeFilters(availableFilters, getAggregatedAttributeCodes(response), request, page, errors);
+        }
 
         // remove the category_uid filter from the search options after the query to not included it in all places
         removeCategoryUidFilterEntriesIfPossible(mutableSearchOptions, request);
@@ -255,6 +273,48 @@ public class SearchResultsServiceImpl implements SearchResultsService {
         searchResultsSet.setErrors(errors);
 
         return new ImmutablePair<>(category, searchResultsSet);
+    }
+
+    // the request parameters except the ones CIF uses for the search itself, e.g. foo for ?foo=bar
+    private static List<String> getRequestedFilterCodes(SearchOptionsImpl searchOptions) {
+        return searchOptions.getAllFilters().keySet().stream()
+            .filter(code -> !SEARCH_PARAMETERS.contains(code))
+            .collect(Collectors.toList());
+    }
+
+    private static List<String> getAggregatedAttributeCodes(GraphqlResponse<Query, Error> response) {
+        Products products = response.getData() != null ? response.getData().getProducts() : null;
+        if (products == null || products.getAggregations() == null) {
+            return Collections.emptyList();
+        }
+        return products.getAggregations().stream()
+            .filter(Objects::nonNull)
+            .map(Aggregation::getAttributeCode)
+            .collect(Collectors.toList());
+    }
+
+    /**
+     * Returns the available filters and the filters of the given codes that are not available yet. Codes that are not fields of
+     * {@code ProductAttributeFilterInput} are ignored, the errors of the queries are added to the given errors.
+     */
+    private List<FilterAttributeMetadata> addAttributeFilters(List<FilterAttributeMetadata> availableFilters, Collection<String> codes,
+        SlingHttpServletRequest request, Page page, List<Error> errors) {
+        List<String> newCodes = codes.stream()
+            .filter(StringUtils::isNotBlank)
+            .filter(code -> availableFilters.stream().noneMatch(f -> code.equals(f.getAttributeCode())))
+            .distinct()
+            .collect(Collectors.toList());
+        if (newCodes.isEmpty()) {
+            return availableFilters;
+        }
+        SearchFilterServiceImpl.AvailableFilters attributeFilters = searchFilterService.retrieveAttributeFilters(request, page, newCodes);
+        errors.addAll(attributeFilters.getErrors());
+        if (attributeFilters.getFilters().isEmpty()) {
+            return availableFilters;
+        }
+        List<FilterAttributeMetadata> filters = new ArrayList<>(availableFilters);
+        filters.addAll(attributeFilters.getFilters());
+        return filters;
     }
 
     private SorterKey findSortKey(SearchOptionsImpl searchOptions) {

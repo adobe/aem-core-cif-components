@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.apache.commons.lang3.tuple.Pair;
@@ -36,6 +37,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.mockito.Answers;
 import org.mockito.ArgumentCaptor;
+import org.mockito.Matchers;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.internal.util.reflection.Whitebox;
@@ -62,10 +64,12 @@ import com.adobe.cq.commerce.core.search.models.Sorter;
 import com.adobe.cq.commerce.graphql.client.GraphqlResponse;
 import com.adobe.cq.commerce.magento.graphql.Aggregation;
 import com.adobe.cq.commerce.magento.graphql.AggregationOption;
+import com.adobe.cq.commerce.magento.graphql.Attribute;
 import com.adobe.cq.commerce.magento.graphql.CategoryInterface;
 import com.adobe.cq.commerce.magento.graphql.CategoryTree;
 import com.adobe.cq.commerce.magento.graphql.CategoryTreeQueryDefinition;
 import com.adobe.cq.commerce.magento.graphql.CurrencyEnum;
+import com.adobe.cq.commerce.magento.graphql.CustomAttributeMetadata;
 import com.adobe.cq.commerce.magento.graphql.FilterEqualTypeInput;
 import com.adobe.cq.commerce.magento.graphql.FilterMatchTypeInput;
 import com.adobe.cq.commerce.magento.graphql.FilterRangeTypeInput;
@@ -78,11 +82,14 @@ import com.adobe.cq.commerce.magento.graphql.UrlRewrite;
 import com.adobe.cq.commerce.magento.graphql.gson.Error;
 import com.day.cq.wcm.api.Page;
 import com.day.cq.wcm.scripting.WCMBindingsConstants;
+import com.google.common.base.Function;
+import com.google.common.collect.ImmutableMap;
 import com.shopify.graphql.support.ID;
 import io.wcm.testing.mock.aem.junit.AemContext;
 
 import static com.adobe.cq.commerce.core.testing.TestContext.newAemContext;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
 import static org.mockito.Matchers.any;
@@ -113,6 +120,7 @@ public class SearchResultsServiceImplTest {
 
     CategoryTree categoryTree = new CategoryTree();
     List<ProductInterface> productHits = new ArrayList<>();
+    List<String> probes = new ArrayList<>();
     MockSlingHttpServletRequest request;
     Resource resource;
     SearchResultsServiceImpl serviceUnderTest;
@@ -161,7 +169,7 @@ public class SearchResultsServiceImplTest {
             new UrlRewrite().setUrl("just-another/category/product")));
         productHits.add(product);
 
-        when(searchFilterService.retrieveCurrentlyAvailableCommerceFiltersInfo(any(), any())).thenReturn(Pair.of(Arrays.asList(
+        when(searchFilterService.retrieveCurrentlyAvailableCommerceFiltersInfo(any(), any())).thenReturn(availableFilters(Arrays.asList(
             createMatchFilterAttributeMetadata(FILTER_ATTRIBUTE_NAME_CODE),
             createStringEqualFilterAttributeMetadata(FILTER_ATTRIBUTE_COLOR_CODE),
             createRangeFilterAttributeMetadata(FILTER_ATTRIBUTE_PRICE1_CODE),
@@ -196,6 +204,10 @@ public class SearchResultsServiceImplTest {
         Whitebox.setInternalState(urlProvider, "systemDefaultProductUrlFormat",
             ProductPageWithCategoryAndUrlKey.INSTANCE);
         Whitebox.setInternalState(urlProvider, "enableContextAwareProductUrls", true);
+    }
+
+    private static SearchFilterServiceImpl.AvailableFilters availableFilters(List<FilterAttributeMetadata> filters, List<Error> errors) {
+        return new SearchFilterServiceImpl.AvailableFilters(filters, errors, false);
     }
 
     private static FilterAttributeMetadata createMatchFilterAttributeMetadata(String attributeCode) {
@@ -318,6 +330,229 @@ public class SearchResultsServiceImplTest {
         assertThat(lifestyleOption.getDisplayLabel()).isEqualTo("Lifestyle");
         assertThat(lifestyleOption.getFilterValue()).isEqualTo("lifestyle");
         assertThat(lifestyleOption.getCount()).isEqualTo(3);
+    }
+
+    @Test
+    public void testIntrospectionDisabledFacetsFromAggregations() {
+        mockIntrospectionDisabled();
+        searchOptions.setAttributeFilters(Collections.emptyMap());
+
+        SearchResultsSet resultsSet = serviceUnderTest.performSearch(searchOptions, resource, productPage, request);
+
+        // a single products query, the filters of the aggregated attributes are resolved after it
+        assertThat(captureProductsQueries()).hasSize(1);
+        assertThat(probes).containsExactly(probeQuery("color:eq", "new:eq", "price:from"));
+        String metadataQuery = captureQueries().stream().filter(q -> q.startsWith("{customAttributeMetadata")).findFirst().get();
+        assertThat(metadataQuery).contains("\"color\"", "\"new\"", "\"price\"").doesNotContain("category_id");
+        assertThat(resultsSet.hasErrors()).isFalse();
+        assertThat(resultsSet.getSearchAggregations()).extracting(SearchAggregation::getIdentifier, SearchAggregation::getFilterable)
+            .containsExactly(tuple("category_id", true), tuple("color", true), tuple("new", true), tuple("price", true));
+        SearchAggregation newAggregation = resultsSet.getSearchAggregations().get(2);
+        assertThat(newAggregation.getOptions()).extracting(SearchAggregationOption::getDisplayLabel).containsExactly("Yes", "No");
+    }
+
+    @Test
+    public void testIntrospectionDisabledAttributeFiltersApplied() {
+        mockIntrospectionDisabled();
+        Map<String, String> filters = new HashMap<>();
+        filters.put("color", "49");
+        filters.put("new", "1");
+        filters.put("price", "20_30");
+        // an attribute that is not a facet of the current page and a text attribute, e.g. typed in the URL
+        filters.put("size", "XL");
+        filters.put("name", "foo");
+        filters.put("utm_source", "newsletter");
+        searchOptions.setAttributeFilters(filters);
+        searchOptions.setCategoryUid("foobar");
+
+        SearchResultsSet resultsSet = serviceUnderTest.performSearch(searchOptions, resource, productPage, request);
+
+        // the filters of the requested attributes are resolved before the search, the aggregated attributes are known then. The
+        // filter types are guessed from the attribute metadata, the wrong guess for name is corrected by the reported filter type
+        assertThat(probes).containsExactly(probeQuery("color:eq", "new:eq", "price:from", "name:eq", "size:eq", "utm_source:eq"));
+        List<String> productsQueries = captureProductsQueries();
+        assertThat(productsQueries).hasSize(1);
+        assertThat(productsQueries.get(0))
+            .contains("category_uid:{eq:\"foobar\"}", "color:{eq:\"49\"}", "new:{eq:\"1\"}", "price:{from:\"20\",to:\"30\"}",
+                "size:{eq:\"XL\"}", "name:{match:\"foo\"}")
+            .doesNotContain("utm_source", "cif_filter_type_probe");
+        assertThat(resultsSet.hasErrors()).isFalse();
+        assertThat(resultsSet.getProductListItems()).hasSize(1);
+        SearchAggregation color = resultsSet.getSearchAggregations().get(1);
+        assertThat(color.getAppliedFilterValue()).contains("49");
+        assertThat(color.getAppliedFilterDisplayLabel()).contains("Red");
+        assertThat(resultsSet.getSearchAggregations().get(2).getAppliedFilterDisplayLabel()).contains("Yes");
+    }
+
+    @Test
+    public void testIntrospectionDisabledAttributeFiltersAppliedFirstErrorOnly() {
+        // Adobe Commerce 2.4.3-p2 and later report only the first validation error if not in developer mode
+        mockIntrospectionDisabled(true);
+        Map<String, String> filters = new HashMap<>();
+        filters.put("color", "49");
+        filters.put("price", "20_30");
+        filters.put("size", "XL");
+        filters.put("name", "foo");
+        filters.put("utm_source", "newsletter");
+        searchOptions.setAttributeFilters(filters);
+
+        SearchResultsSet resultsSet = serviceUnderTest.performSearch(searchOptions, resource, productPage, request);
+
+        // the codes after the first error are probed again
+        assertThat(probes).containsExactly(probeQuery("color:eq", "price:from", "name:eq", "size:eq", "utm_source:eq"),
+            probeQuery("size:eq", "utm_source:eq"), probeQuery("new:eq"));
+        List<String> productsQueries = captureProductsQueries();
+        assertThat(productsQueries).hasSize(1);
+        assertThat(productsQueries.get(0))
+            .contains("color:{eq:\"49\"}", "price:{from:\"20\",to:\"30\"}", "size:{eq:\"XL\"}", "name:{match:\"foo\"}")
+            .doesNotContain("utm_source", "cif_filter_type_probe");
+        assertThat(resultsSet.hasErrors()).isFalse();
+        assertThat(resultsSet.getSearchAggregations()).extracting(SearchAggregation::getIdentifier, SearchAggregation::getFilterable)
+            .containsExactly(tuple("category_id", true), tuple("color", true), tuple("new", true), tuple("price", true));
+    }
+
+    @Test
+    public void testIntrospectionDisabledOtherParametersNotApplied() {
+        mockIntrospectionDisabled();
+        Map<String, String> filters = new HashMap<>();
+        filters.put("utm_source", "newsletter");
+        filters.put("page", "2");
+        filters.put(Sorter.PARAMETER_SORT_KEY, "name");
+        filters.put(Sorter.PARAMETER_SORT_ORDER, Sorter.Order.ASC.name());
+        searchOptions.setAttributeFilters(filters);
+
+        serviceUnderTest.performSearch(searchOptions, resource, productPage, request);
+
+        // the parameters of the search itself are not probed, the others are ignored if they are not filter fields
+        assertThat(probes).containsExactly(probeQuery("utm_source:eq"), probeQuery("color:eq", "new:eq", "price:from"));
+        List<String> productsQueries = captureProductsQueries();
+        assertThat(productsQueries).hasSize(1);
+        assertThat(productsQueries.get(0)).doesNotContain("utm_source");
+    }
+
+    @Test
+    public void testIntrospectionDisabledWithoutAggregations() {
+        mockIntrospectionDisabled();
+        searchOptions.setAttributeFilters(Collections.emptyMap());
+        when(products.getAggregations()).thenReturn(null);
+
+        SearchResultsSet resultsSet = serviceUnderTest.performSearch(searchOptions, resource, productPage, request);
+
+        assertThat(captureProductsQueries()).hasSize(1);
+        assertThat(probes).isEmpty();
+        assertThat(captureQueries().stream().filter(q -> q.startsWith("{customAttributeMetadata"))).isEmpty();
+        assertThat(resultsSet.hasErrors()).isFalse();
+        assertThat(resultsSet.getSearchAggregations()).isEmpty();
+    }
+
+    @Test
+    public void testIntrospectionDisabledProductsQueryErrors() {
+        mockIntrospectionDisabled();
+        searchOptions.setAttributeFilters(Collections.emptyMap());
+        Error error = new Error();
+        error.setMessage("Internal server error");
+        GraphqlResponse<Query, Error> errorResponse = new GraphqlResponse<>();
+        errorResponse.setErrors(Collections.singletonList(error));
+        when(magentoGraphqlClient.execute(Matchers.startsWith("{products"))).thenReturn(errorResponse);
+
+        SearchResultsSet resultsSet = serviceUnderTest.performSearch(searchOptions, resource, productPage, request);
+
+        // no probe queries for the aggregated attributes
+        List<String> queries = captureQueries();
+        assertThat(queries.stream().filter(q -> q.startsWith("{products"))).hasSize(1);
+        assertThat(queries.stream().filter(q -> q.startsWith("{customAttributeMetadata"))).isEmpty();
+        assertThat(resultsSet.getErrors()).containsExactly(error);
+    }
+
+    @Test
+    public void testIntrospectionDisabledProbeErrors() {
+        mockIntrospectionDisabled();
+        searchOptions.setAttributeFilters(Collections.singletonMap("color", "49"));
+        Error error = error(MagentoGraphqlClient.RUNTIME_ERROR_CATEGORY);
+        GraphqlResponse<Query, Error> errorResponse = new GraphqlResponse<>();
+        errorResponse.setErrors(Collections.singletonList(error));
+        when(magentoGraphqlClient.execute(Matchers.startsWith(SearchFilterServiceImplTest.PROBE_QUERY_START))).thenReturn(errorResponse);
+
+        SearchResultsSet resultsSet = serviceUnderTest.performSearch(searchOptions, resource, productPage, request);
+
+        // the search does not fail, the attributes with unknown filters are not applied and not filterable
+        List<String> productsQueries = captureProductsQueries();
+        assertThat(productsQueries).hasSize(1);
+        assertThat(productsQueries.get(0)).doesNotContain("color:");
+        assertThat(resultsSet.getErrors()).containsExactly(error, error);
+        assertThat(resultsSet.getProductListItems()).hasSize(1);
+        SearchAggregation color = resultsSet.getSearchAggregations().get(1);
+        assertThat(color.getFilterable()).isFalse();
+        assertThat(color.getAppliedFilterValue()).contains("49");
+    }
+
+    /**
+     * Uses the search filter service with GraphQL introspection disabled in Adobe Commerce, the probe queries are answered like
+     * Adobe Commerce for the attributes color, name, new, price and size. The search returns aggregations for category_id, color,
+     * new and price.
+     */
+    private void mockIntrospectionDisabled() {
+        mockIntrospectionDisabled(false);
+    }
+
+    /**
+     * Same as {@link #mockIntrospectionDisabled()}, if firstErrorOnly is true only the first validation error of the probe queries
+     * is reported.
+     */
+    private void mockIntrospectionDisabled(boolean firstErrorOnly) {
+        Whitebox.setInternalState(serviceUnderTest, "searchFilterService", context.registerInjectActivateService(
+            new SearchFilterServiceImpl()));
+        Error introspectionError = new Error();
+        introspectionError.setMessage("GraphQL introspection is not allowed, but the query contained __schema or __type");
+        GraphqlResponse<Query, Error> typeResponse = new GraphqlResponse<>();
+        typeResponse.setErrors(Collections.singletonList(introspectionError));
+        when(magentoGraphqlClient.execute(Matchers.startsWith("{__type"))).thenReturn(typeResponse);
+
+        GraphqlResponse<Query, Error> metadataResponse = new GraphqlResponse<>();
+        metadataResponse.setData(new Query().setCustomAttributeMetadata(new CustomAttributeMetadata().setItems(Arrays.asList(
+            new Attribute().setAttributeCode("color").setAttributeType("Int").setInputType("select"),
+            new Attribute().setAttributeCode("new").setAttributeType("Int").setInputType("boolean"),
+            new Attribute().setAttributeCode("price").setAttributeType("Float").setInputType("price")))));
+        when(magentoGraphqlClient.execute(Matchers.startsWith("{customAttributeMetadata"))).thenReturn(metadataResponse);
+
+        String equal = FilterEqualTypeInput.class.getSimpleName();
+        Function<String, GraphqlResponse<Query, Error>> probe = SearchFilterServiceImplTest.commerceProbe(ImmutableMap.of("color", equal,
+            "name", FilterMatchTypeInput.class.getSimpleName(), "new", equal, "price", FilterRangeTypeInput.class.getSimpleName(), "size",
+            equal), false, true, firstErrorOnly, probes);
+        when(magentoGraphqlClient.execute(Matchers.startsWith(SearchFilterServiceImplTest.PROBE_QUERY_START)))
+            .thenAnswer(invocation -> probe.apply(invocation.getArgumentAt(0, String.class)));
+
+        when(products.getAggregations()).thenReturn(Arrays.asList(
+            new Aggregation().setAttributeCode("category_id").setLabel("Category").setOptions(Collections.singletonList(
+                new AggregationOption().setLabel("Tops").setValue("12").setCount(1))),
+            new Aggregation().setAttributeCode("color").setLabel("Color").setOptions(Arrays.asList(
+                new AggregationOption().setLabel("Red").setValue("49").setCount(1),
+                new AggregationOption().setLabel("Blue").setValue("50").setCount(1))),
+            new Aggregation().setAttributeCode("new").setLabel("New").setOptions(Arrays.asList(
+                new AggregationOption().setLabel("1").setValue("1").setCount(1),
+                new AggregationOption().setLabel("0").setValue("0").setCount(1))),
+            new Aggregation().setAttributeCode("price").setLabel("Price").setOptions(Collections.singletonList(
+                new AggregationOption().setLabel("20-30").setValue("20_30").setCount(1)))));
+    }
+
+    private List<String> captureQueries() {
+        ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
+        verify(magentoGraphqlClient, Mockito.atLeastOnce()).execute(captor.capture());
+        return captor.getAllValues();
+    }
+
+    private List<String> captureProductsQueries() {
+        return captureQueries().stream()
+            .filter(q -> q.startsWith("{products") && !q.startsWith(SearchFilterServiceImplTest.PROBE_QUERY_START))
+            .collect(Collectors.toList());
+    }
+
+    // each probe is <code>:<field>, the field of the guessed filter type
+    private static String probeQuery(String... probes) {
+        return Arrays.stream(probes)
+            .map(probe -> probe.replace(":", ":{") + ":\"\"}")
+            .collect(Collectors.joining("\n", SearchFilterServiceImplTest.PROBE_QUERY_START,
+                "\ncif_filter_type_probe:{eq:\"\"}\n}){total_count}}"));
     }
 
     @Test
@@ -522,7 +757,7 @@ public class SearchResultsServiceImplTest {
     public void testFilterServiceErrorsArePropagatedToSearchResults() {
         Error error = error(MagentoGraphqlClient.RUNTIME_ERROR_CATEGORY);
         when(searchFilterService.retrieveCurrentlyAvailableCommerceFiltersInfo(any(), any()))
-            .thenReturn(Pair.of(Collections.emptyList(), Collections.singletonList(error)));
+            .thenReturn(availableFilters(Collections.emptyList(), Collections.singletonList(error)));
 
         SearchResultsSet failed = serviceUnderTest.performSearch(searchOptions, resource, productPage, request);
 
@@ -530,7 +765,7 @@ public class SearchResultsServiceImplTest {
         assertThat(failed.hasErrors()).isTrue();
 
         when(searchFilterService.retrieveCurrentlyAvailableCommerceFiltersInfo(any(), any()))
-            .thenReturn(Pair.of(Collections.emptyList(), Collections.emptyList()));
+            .thenReturn(availableFilters(Collections.emptyList(), Collections.emptyList()));
 
         SearchResultsSet empty = serviceUnderTest.performSearch(searchOptions, resource, productPage, request);
 
@@ -693,7 +928,7 @@ public class SearchResultsServiceImplTest {
         productsResponse.setErrors(Collections.singletonList(productError));
         when(magentoGraphqlClient.execute(any())).thenReturn(categoryResponse, productsResponse);
         when(searchFilterService.retrieveCurrentlyAvailableCommerceFiltersInfo(any(), any()))
-            .thenReturn(Pair.of(Collections.emptyList(), Collections.singletonList(metadataError)));
+            .thenReturn(availableFilters(Collections.emptyList(), Collections.singletonList(metadataError)));
         searchOptions.getAttributeFilters().put("category_id", "42");
 
         SearchResultsSet result = serviceUnderTest.performSearch(searchOptions, resource, productPage, request);
@@ -724,7 +959,7 @@ public class SearchResultsServiceImplTest {
         Error metadataError = error("metadata-error");
         AbstractCategoryRetriever retriever = categoryRetriever(categoryTree, Collections.singletonList(categoryError), true);
         when(searchFilterService.retrieveCurrentlyAvailableCommerceFiltersInfo(any(), any()))
-            .thenReturn(Pair.of(Collections.emptyList(), Collections.singletonList(metadataError)));
+            .thenReturn(availableFilters(Collections.emptyList(), Collections.singletonList(metadataError)));
 
         SearchResultsSet result = serviceUnderTest.performSearch(searchOptions, resource, productPage, request,
             null, retriever).getRight();

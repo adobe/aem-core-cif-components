@@ -71,7 +71,7 @@ public class AggregationToSearchAggregationConverter implements Function<Aggrega
         setFilterValue.ifPresent(appliedValue -> {
             searchAggregation.setAppliedFilterValue(appliedValue);
             searchAggregation.setAppliedFilterDisplayLabel(getAppliedFilterDisplayLabel(aggregation, appliedValue, identifier,
-                attributeMetadata.get()));
+                attributeMetadata.orElse(null)));
         });
 
         return searchAggregation;
