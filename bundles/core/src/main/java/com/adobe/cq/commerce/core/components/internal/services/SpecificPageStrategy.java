@@ -34,6 +34,7 @@ import org.osgi.service.metatype.annotations.ObjectClassDefinition;
 import com.adobe.cq.commerce.core.components.internal.services.site.SiteStructureImpl;
 import com.adobe.cq.commerce.core.components.internal.services.urlformats.UrlFormatBase;
 import com.adobe.cq.commerce.core.components.models.common.SiteStructure;
+import com.adobe.cq.commerce.core.components.services.page.SpecificPageProvider;
 import com.adobe.cq.commerce.core.components.services.urls.CategoryUrlFormat;
 import com.adobe.cq.commerce.core.components.services.urls.ProductUrlFormat;
 import com.day.cq.wcm.api.Page;
@@ -42,9 +43,13 @@ import com.day.cq.wcm.api.Page;
  * This Component is used by the {@link UrlProviderImpl} to get a specific page for a given product page. If it is not enabled the
  * {@link UrlProviderImpl} will not create links to specific pages.
  */
-@Component(service = SpecificPageStrategy.class)
+@Component(
+    service = {
+        SpecificPageProvider.class,
+        SpecificPageStrategy.class
+    })
 @Designate(ocd = SpecificPageStrategy.Configuration.class)
-public class SpecificPageStrategy {
+public class SpecificPageStrategy implements SpecificPageProvider {
 
     private static final String SELECTOR_FILTER_PROPERTY = "selectorFilter";
     private static final String SELECTOR_FILTER_TYPE_PROPERTY = SELECTOR_FILTER_PROPERTY + "Type";
@@ -78,14 +83,17 @@ public class SpecificPageStrategy {
      *
      * @return
      */
+    @Override
     public boolean isGenerateSpecificPageUrlsEnabled() {
         return generateSpecificPageUrls;
     }
 
+    @Override
     public Page getGenericPage(SiteStructure siteStructure, ProductUrlFormat.Params params) {
         return getGenericPage(siteStructure.getProductPages(), cp -> this.isSpecificCatalogPageFor(cp, params));
     }
 
+    @Override
     public Page getGenericPage(SiteStructure siteStructure, CategoryUrlFormat.Params params) {
         return getGenericPage(siteStructure.getCategoryPages(), cp -> this.isSpecificCatalogPageFor(cp, params));
     }
@@ -114,6 +122,7 @@ public class SpecificPageStrategy {
         return traverse(page).filter(this::isSpecificPage);
     }
 
+    @Override
     public Page getSpecificPage(Page page, ProductUrlFormat.Params params) {
         return findSpecificPages(page)
             .filter(candidate -> isSpecificPageFor(candidate, params))
@@ -168,6 +177,7 @@ public class SpecificPageStrategy {
         return false;
     }
 
+    @Override
     public Page getSpecificPage(Page page, CategoryUrlFormat.Params params) {
         return findSpecificPages(page)
             .filter(candidate -> isSpecificPageFor(candidate, params))
