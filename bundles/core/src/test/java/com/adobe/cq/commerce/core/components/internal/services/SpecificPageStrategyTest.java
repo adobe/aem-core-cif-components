@@ -15,6 +15,7 @@
  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~*/
 package com.adobe.cq.commerce.core.components.internal.services;
 
+import com.adobe.cq.commerce.core.components.services.page.SpecificPageProvider;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -31,6 +32,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class SpecificPageStrategyTest {
 
@@ -50,6 +52,13 @@ public class SpecificPageStrategyTest {
         productPage = context.pageManager().getPage("/content/product-page");
         categoryPage = context.pageManager().getPage("/content/category-page");
         anyPage = context.pageManager().getPage("/content/catalog-page");
+    }
+
+    @Test
+    public void testServiceShouldBeAvailableThroughProvider() {
+        SpecificPageProvider provider = context.getService(SpecificPageProvider.class);
+        assertNotNull(provider);
+        assertThat(provider).isInstanceOf(SpecificPageStrategy.class);
     }
 
     @Test
